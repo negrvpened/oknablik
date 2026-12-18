@@ -169,6 +169,7 @@ const SERVICE_CATEGORIES = {
 };
 
 const MAIN_BUTTONS = [
+  [{ type: "link", text: "🌐 Наш сайт", url: "https://oknablik.ru" }],
   [{ type: "callback", text: "Окна ПВХ", payload: "category:windows" }],
   [{ type: "callback", text: "Жалюзи и рулонные шторы", payload: "category:blinds" }],
   [{ type: "callback", text: "Двери", payload: "category:doors" }],
