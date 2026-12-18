@@ -3,10 +3,14 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import nodemailer from "nodemailer";
 import pg from "pg";
+import { createCrm, cleanTrack } from "./crm/routes.js";
+import { classifySource, normPhone } from "./crm/util.js";
 
 const { Pool } = pg;
 const app = express();
 app.disable("x-powered-by");
+// Render стоит за прокси: нужно для настоящего IP клиента (лимиты запросов) и флага Secure у cookie.
+app.set("trust proxy", 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.use(express.json({ limit: "20kb" }));
 
@@ -14,6 +18,8 @@ const allowedOrigins = (process.env.ALLOWED_ORIGIN || "")
   .split(",").map((value) => value.trim()).filter(Boolean);
 
 app.use((req, res, next) => {
+  // CRM работает на этом же адресе и сама проверяет источник запросов.
+  if (req.path === "/crm" || req.path.startsWith("/crm/")) return next();
   const origin = req.headers.origin;
   if (origin && allowedOrigins.includes(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
@@ -39,18 +45,32 @@ const requestLimiter = rateLimit({
 const pool = process.env.DATABASE_URL
   ? new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
+      ssl: /@(localhost|127\.0\.0\.1)[:/]/.test(process.env.DATABASE_URL) ? false : { rejectUnauthorized: false },
       max: 5,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000
     })
   : null;
 
+// Neon закрывает простаивающие соединения: без обработчика это событие роняет весь сервис (502 для бота).
+pool?.on("error", (error) => console.error("Postgres pool error:", String(error)));
+process.on("unhandledRejection", (error) => console.error("unhandledRejection:", String(error)));
+process.on("uncaughtException", (error) => console.error("uncaughtException:", String(error)));
+
 let databaseStatus = pool ? "connecting" : "not_configured";
+let markDbSettled;
+const dbSettled = new Promise((resolve) => { markDbSettled = resolve; });
+let crmSchemaReady = false;
+
+const crm = createCrm({ pool, isDbReady: () => databaseStatus === "ready" && crmSchemaReady });
+// На поддомене crm.* корень сразу ведёт в CRM: crm.oknablik.ru открывается без «/crm/».
+app.get("/", (req, res, next) => (req.hostname.startsWith("crm.") ? res.redirect("/crm/") : next()));
+app.use("/crm", crm.router);
 
 async function initializeDatabase() {
   if (!pool) {
     console.log("DATABASE_URL is missing: database storage is disabled");
+    markDbSettled();
     return;
   }
   try {
@@ -93,19 +113,39 @@ async function initializeDatabase() {
       )
     `);
     databaseStatus = "ready";
+    markDbSettled();
     console.log("Neon PostgreSQL connected; tables are ready");
+    // Таблицы CRM создаются отдельно: их сбой не должен мешать приёму заявок с сайта.
+    try {
+      await crm.migrate();
+      crmSchemaReady = true;
+      crm.startBackgroundSync();
+      console.log("CRM tables are ready" + (crm.enabled ? "" : " (CRM_USERS is not set: web interface is disabled)"));
+    } catch (error) {
+      console.error("CRM migration failed:", String(error));
+    }
   } catch (error) {
     databaseStatus = "error";
+    markDbSettled();
     console.error("Neon database initialization failed:", String(error));
   }
 }
 
 async function saveWebsiteRequest(data) {
-  if (!pool || databaseStatus !== "ready") return;
+  if (!pool || databaseStatus !== "ready") return false;
+  if (!crmSchemaReady) {
+    await pool.query(
+      "INSERT INTO website_requests (name, phone, service, address, comment) VALUES ($1, $2, $3, $4, $5)",
+      [data.name, data.phone, data.service, data.address, data.comment]
+    );
+    return true;
+  }
   await pool.query(
-    "INSERT INTO website_requests (name, phone, service, address, comment) VALUES ($1, $2, $3, $4, $5)",
-    [data.name, data.phone, data.service, data.address, data.comment]
+    "INSERT INTO website_requests (name, phone, service, address, comment, phone_norm, source, track) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    [data.name, data.phone, data.service, data.address, data.comment,
+      normPhone(data.phone), classifySource(data.track), JSON.stringify(data.track)]
   );
+  return true;
 }
 
 async function saveMaxMessage({ chatId, userId, updateType, messageText }) {
@@ -151,16 +191,25 @@ async function sendBotMessage(userId, messageText, buttons) {
       payload: { buttons }
     }];
   }
-  const response = await fetch("https://platform-api2.max.ru/messages?user_id=" +
-    encodeURIComponent(String(userId)), {
-    method: "POST",
-    headers: { "Authorization": token, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!response.ok) {
-    throw new Error("MAX bot reply " + response.status + ": " + (await response.text()).slice(0, 300));
+  // Два быстрых попытки вместо одной долгой: клиент не должен ждать ответ бота полминуты.
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch("https://platform-api2.max.ru/messages?user_id=" +
+        encodeURIComponent(String(userId)), {
+        method: "POST",
+        headers: { "Authorization": token, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8000)
+      });
+      if (response.ok) return;
+      lastError = new Error("MAX bot reply " + response.status + ": " + (await response.text()).slice(0, 300));
+      if (response.status < 500 && response.status !== 429) break;
+    } catch (error) {
+      lastError = error;
+    }
   }
+  throw lastError;
 }
 
 async function showMainMenu(userId) {
@@ -185,12 +234,31 @@ async function showCategoryServices(userId, categoryId) {
   await sendBotMessage(userId, category.title + "\n\nВыберите нужную услугу:", buttons);
 }
 
+// Заявка из бота попадает в общий список заявок CRM (рядом с заявками с сайта).
+async function saveBotLead(userId, service, details) {
+  if (!pool || databaseStatus !== "ready" || !crmSchemaReady) return;
+  const phoneMatch = details.match(/(?:\+7|8|7)?[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/);
+  const phone = phoneMatch ? phoneMatch[0].trim() : "";
+  const known = (await pool.query("SELECT name FROM bot_users WHERE user_id = $1", [String(userId)])).rows[0]?.name;
+  await pool.query(
+    "INSERT INTO website_requests (name, phone, service, address, comment, phone_norm, source, track) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    [known || "Клиент из бота MAX", phone, service.slice(0, 120), "", details.slice(0, 1500), normPhone(phone),
+      "Чат-бот MAX", JSON.stringify({ max_user_id: String(userId) })]
+  );
+}
+
 async function saveBotRequest(userId, service, details) {
   if (pool && databaseStatus === "ready") {
     await pool.query(
       "INSERT INTO bot_requests (user_id, service, details) VALUES ($1, $2, $3)",
       [String(userId), service, details]
     );
+    try {
+      await saveBotLead(userId, service, details);
+    } catch (error) {
+      // Сбой записи в CRM не должен терять заявку: она уже в bot_requests и уйдёт в уведомления.
+      console.error("Could not save bot lead to CRM:", String(error));
+    }
   }
   const message = [
     "Новая заявка из чат-бота «Блик»",
@@ -304,6 +372,7 @@ async function handleMaxUpdate(update) {
     if (service) {
       try {
         await saveBotRequest(userId, service, text);
+        crm.trackBotRequest(userId, service).catch((e) => console.error("bot analytics:", String(e)));
         await pool.query("DELETE FROM bot_sessions WHERE user_id = $1", [String(userId)]);
         await sendBotMessage(userId, "Спасибо! Заявка принята и передана компании «Блик». Мы свяжемся с вами.");
       } catch (error) {
@@ -325,13 +394,43 @@ app.get("/health", (_req, res) => res.json({
 }));
 
 // MAX sends chat events here. Keep the webhook secret in Render Environment.
-app.post("/webhook", async (req, res) => {
+// Отвечаем MAX сразу (200), а событие обрабатываем в фоне: иначе MAX считает вебхук упавшим и повторяет доставку с большими паузами.
+const seenUpdates = new Map();
+const userQueues = new Map();
+
+function updateKey(update) {
+  const cb = update.callback || {};
+  const msg = update.message || {};
+  return [update.update_type, update.timestamp, cb.callback_id || msg.body?.mid || "",
+    cb.user?.user_id || msg.sender?.user_id || update.user?.user_id || ""].join("|");
+}
+
+// События одного человека идут строго по очереди (меню → услуга → текст заявки), разных людей — параллельно.
+function enqueue(userId, task) {
+  const key = String(userId || "anon");
+  const prev = userQueues.get(key) || Promise.resolve();
+  const next = prev.then(task, task).catch((error) => console.error("MAX update failed:", String(error)));
+  userQueues.set(key, next);
+  next.finally(() => { if (userQueues.get(key) === next) userQueues.delete(key); });
+}
+
+app.post("/webhook", (req, res) => {
   const expected = process.env.MAX_WEBHOOK_SECRET;
   const received = req.get("X-Max-Bot-Api-Secret");
   if (!expected || received !== expected) {
     return res.sendStatus(401);
   }
+  res.sendStatus(200);
+
   const update = req.body || {};
+  const key = updateKey(update);
+  if (seenUpdates.has(key)) return; // повторная доставка того же события
+  seenUpdates.set(key, Date.now());
+  if (seenUpdates.size > 2000) {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [k, t] of seenUpdates) if (t < cutoff) seenUpdates.delete(k);
+  }
+
   const message = update.message || {};
   const recipient = message.recipient || {};
   const sender = message.sender || update.callback?.user || update.user || {};
@@ -348,18 +447,22 @@ app.post("/webhook", async (req, res) => {
     timestamp: update.timestamp
   }));
 
-  try {
-    await saveMaxMessage({
-      chatId: chatId == null ? null : String(chatId),
-      userId: userId == null ? null : String(userId),
-      updateType: update.update_type || null,
-      messageText: messageText.slice(0, 4000) || String(update.callback?.payload || "")
-    });
+  enqueue(userId, async () => {
+    // Первое сообщение после «пробуждения» сервиса: ждём базу (до 20 с), а не отвечаем «временно недоступно».
+    await Promise.race([dbSettled, new Promise((resolve) => setTimeout(resolve, 20000))]);
+    // Сначала отвечаем клиенту, запись в базу и аналитика — параллельно и не блокируют ответ.
+    const logging = Promise.allSettled([
+      saveMaxMessage({
+        chatId: chatId == null ? null : String(chatId),
+        userId: userId == null ? null : String(userId),
+        updateType: update.update_type || null,
+        messageText: messageText.slice(0, 4000) || String(update.callback?.payload || "")
+      }),
+      crm.trackBot(update, SERVICE_CATEGORIES)
+    ]).then((results) => results.forEach((r) => r.status === "rejected" && console.error("MAX log failed:", String(r.reason))));
     await handleMaxUpdate(update);
-  } catch (error) {
-    console.error("Could not process MAX webhook update:", String(error));
-  }
-  return res.sendStatus(200);
+    await logging;
+  });
 });
 
 app.post("/api/requests", requestLimiter, async (req, res) => {
@@ -370,7 +473,9 @@ app.post("/api/requests", requestLimiter, async (req, res) => {
     phone: clean(phone, 40),
     service: clean(service, 120),
     address: clean(address, 250),
-    comment: clean(comment, 1500)
+    comment: clean(comment, 1500),
+    // Откуда пришёл посетитель (метки и referrer, сохранённые сайтом при первом заходе).
+    track: cleanTrack(req.body?.track)
   };
 
   if (!data.name || !data.phone || !data.address || !data.service) {
@@ -382,8 +487,9 @@ app.post("/api/requests", requestLimiter, async (req, res) => {
     return res.status(400).json({ error: "Проверьте номер телефона." });
   }
 
+  let saved = false;
   try {
-    await saveWebsiteRequest(data);
+    saved = await saveWebsiteRequest(data);
   } catch (error) {
     // Database failure must not block delivery of an otherwise valid customer request.
     console.error("Could not save website request to Neon:", String(error));
@@ -439,7 +545,9 @@ app.post("/api/requests", requestLimiter, async (req, res) => {
     })());
   }
 
+  // Заявка в базе (её видно в CRM) — посетителю это успех, даже если уведомления не настроены.
   if (!jobs.length) {
+    if (saved) return res.status(200).json({ ok: true, delivered: 0, channels: 0 });
     return res.status(503).json({ error: "Каналы отправки ещё не настроены." });
   }
 
@@ -448,6 +556,7 @@ app.post("/api/requests", requestLimiter, async (req, res) => {
   if (succeeded === 0) {
     console.error("All notification channels failed:", results.map((item) =>
       item.status === "rejected" ? String(item.reason) : "ok"));
+    if (saved) return res.status(200).json({ ok: true, delivered: 0, channels: jobs.length });
     return res.status(502).json({ error: "Не удалось отправить заявку. Попробуйте позже." });
   }
 
@@ -461,9 +570,21 @@ app.post("/api/requests", requestLimiter, async (req, res) => {
 const port = Number(process.env.PORT || 10000);
 app.listen(port, "0.0.0.0", async () => {
   console.log("Blik requests server listening on port " + port);
-  await initializeDatabase();
+  initializeDatabase();
   registerMaxWebhook();
+  startKeepAlive();
 });
+
+// Бесплатный Render усыпляет сервис через 15 минут без запросов, и первое сообщение клиента ждёт «пробуждения».
+// Раз в 10 минут обращаемся к собственному публичному адресу, чтобы сервис не засыпал.
+function startKeepAlive() {
+  const url = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
+  if (!url) return;
+  setInterval(() => {
+    fetch(url.replace(/\/$/, "") + "/health", { signal: AbortSignal.timeout(10000) })
+      .catch((error) => console.error("Keep-alive ping failed:", String(error)));
+  }, 10 * 60 * 1000).unref?.();
+}
 
 async function registerMaxWebhook() {
   const token = process.env.MAX_BOT_TOKEN;
