@@ -105,7 +105,7 @@ function showLogin(msg) {
     } catch (ex) { err.textContent = ex.message; pass.value = ""; }
   } },
   h("h1", { text: "Блик · CRM" }),
-  h("div", { class: "muted", text: "Вход для менеджеров" }),
+  h("div", { class: "muted", text: "Вход для менеджеров и сотрудников" }),
   h("label", { class: "field" }, "Логин", login),
   h("label", { class: "field" }, "Пароль", pass),
   err,
@@ -118,6 +118,7 @@ async function start() {
     st.me = await api("GET", "/me");
   } catch { return showLogin(); }
   st.user = st.me.user;
+  if (st.me.role === "staff") return startStaff();
   renderShell();
   clearInterval(st.timer);
   st.timer = setInterval(() => {
@@ -127,7 +128,7 @@ async function start() {
 }
 
 /* ---------- каркас ---------- */
-const tabs = [["dashboard", "Обзор"], ["leads", "Заявки"], ["orders", "Рассрочки"], ["bot", "Бот"]];
+const tabs = [["dashboard", "Обзор"], ["leads", "Заявки"], ["measures", "Замеры"], ["orders", "Рассрочки"], ["clients", "Клиенты"], ["contracts", "Договоры"], ["jobs", "Выезды"], ["staff", "Сотрудники"], ["stock", "Склад"], ["cars", "Автомобили"], ["bot", "Бот"]];
 let tabButtons = {};
 let view;
 function renderShell() {
@@ -140,7 +141,7 @@ function renderShell() {
   view = h("main");
   app.replaceChildren(
     h("header", { class: "top" }, h("div", { class: "in" },
-      h("div", { class: "logo" }, "Блик ", h("b", { text: "CRM" })), nav, h("div", { class: "spacer" }),
+      h("div", { class: "logo" }, "Блик ", h("b", { text: "CRM" })), nav, h("div", { class: "spacer" }), globalSearch(),
       h("span", { class: "muted small", text: st.user }),
       h("button", { class: "btn small", text: "Выйти", onclick: async () => { await run(() => api("POST", "/logout")); showLogin(); } }))),
     view);
@@ -152,7 +153,7 @@ async function renderTab(silent) {
   for (const [id, b] of Object.entries(tabButtons)) b.classList.toggle("on", id === st.tab);
   if (!silent) view.replaceChildren(h("div", { class: "empty", text: "Загрузка…" }));
   const token = (st.renderToken = (st.renderToken || 0) + 1);
-  const content = await run(() => ({ dashboard: dashboardView, leads: leadsView, orders: ordersView, bot: botView })[st.tab]());
+  const content = await run(() => ({ dashboard: dashboardView, leads: leadsView, orders: ordersView, measures: measuresView, clients: clientsView, contracts: contractsView, jobs: jobsView, staff: staffView, stock: stockView, cars: carsView, bot: botView })[st.tab]());
   if (content && token === st.renderToken) view.replaceChildren(content);
 }
 
@@ -394,7 +395,8 @@ function renderBackground() { renderTab(true); }
 function orderRow(o, onclick) {
   const paidPct = pct(o.paid, o.total);
   return h("div", { class: "order" + (o.state === "overdue" ? " is-overdue" : ""), onclick, tabindex: 0, role: "button", onkeydown: (e) => { if (e.key === "Enter") onclick(); } },
-    h("div", {}, h("div", { class: "nm", style: "font-weight:700", text: o.customer_name }), h("div", { class: "muted small", text: o.title })),
+    h("div", {}, h("div", { class: "nm", style: "font-weight:700", text: (o.contract_number ? "№" + o.contract_number + " · " : "") + o.customer_name }), h("div", { class: "muted small", text: [o.title, o.locality].filter(Boolean).join(" · ") }),
+      o.delivery_date || o.install_date ? h("div", { class: "muted small", text: [o.delivery_date ? "доставка " + dateRu(o.delivery_date) : "", o.install_date ? "монтаж " + dateRu(o.install_date) : ""].filter(Boolean).join(" · ") }) : null),
     h("div", {}, h("div", { class: "bar green" }, h("i", { style: `width:${Math.min(100, paidPct)}%` })),
       h("div", { class: "small", style: "margin-top:4px" }, "Оплачено ", h("b", { text: rub(o.paid) }), " из " + rub(o.total) + " · ", h("b", { text: "осталось " + rub(o.remaining) }))),
     h("div", { class: "right" }, h("span", { class: "badge " + o.state, text: ORDER_STATE[o.state] }),
@@ -437,6 +439,7 @@ function paintOrder(box, close, o, after) {
   put(box,
     h("h2", { text: o.customer_name }),
     h("div", { class: "row small muted" }, h("span", { class: "badge " + o.state, text: ORDER_STATE[o.state] }), o.title, o.phone ? h("a", { href: telHref(o.phone), text: o.phone }) : null),
+    o.contract_number || o.locality || o.delivery_date || o.install_date ? h("dl", { class: "kv" }, [["№ договора", o.contract_number], ["Населённый пункт", o.locality], ["Доставка", o.delivery_date ? dateRu(o.delivery_date) : ""], ["Монтаж", o.install_date ? dateRu(o.install_date) : ""]].filter(([, v]) => v).map(([k, v]) => [h("dt", { text: k }), h("dd", { text: v })])) : null,
     h("div", { class: "cards", style: "margin:14px 0" }, kpi(rub(o.total), "Сумма заказа"), kpi(rub(o.paid), "Оплачено"), kpi(rub(o.remaining), "Осталось оплатить", o.state === "overdue" ? "warn" : "")),
     o.state === "overdue" ? h("div", { class: "banner err", text: `Просрочено ${rub(o.overdue_amount)} — уже ${o.overdue_days} дн.` }) : o.next_due ? h("div", { class: "banner", style: "background:var(--blue-bg);color:var(--blue)", text: `Следующий платёж: ${rub(o.next_due.amount)} до ${dateRu(o.next_due.date)}` }) : null,
     o.unscheduled > 0 && o.rows.length ? h("div", { class: "banner", style: "margin-top:8px", text: `${rub(o.unscheduled)} не распределены по графику платежей — измените график.` }) : null,
@@ -528,6 +531,10 @@ function openOrderForm({ lead, order, onSaved }) {
       title: h("input", { value: order?.title || lead?.service || "", required: true, placeholder: "Например: Натяжные потолки, 3 комнаты" }),
       total: h("input", { type: "number", min: "0", step: "0.01", value: order ? String(order.total) : "", required: true }),
       prepaid: h("input", { type: "number", min: "0", step: "0.01", value: "0" }),
+      contract_number: h("input", { value: order?.contract_number || "", placeholder: "Например: 15" }),
+      locality: h("input", { value: order?.locality || lead?.address || "", placeholder: "Город, село, посёлок" }),
+      delivery_date: h("input", { type: "date", value: order?.delivery_date || "" }),
+      install_date: h("input", { type: "date", value: order?.install_date || "" }),
       note: h("textarea", {})
     };
     f.note.value = order?.note || "";
@@ -546,7 +553,8 @@ function openOrderForm({ lead, order, onSaved }) {
     box.append(h("h2", { text: editing ? "Изменить заказ" : "Новый заказ" }),
       h("form", { class: "stack", style: "margin-top:12px", onsubmit: async (e) => {
         e.preventDefault();
-        const body = { customer_name: f.customer_name.value, phone: f.phone.value, title: f.title.value, total: f.total.value, note: f.note.value };
+        const body = { customer_name: f.customer_name.value, phone: f.phone.value, title: f.title.value, total: f.total.value, note: f.note.value,
+          contract_number: f.contract_number.value, locality: f.locality.value, delivery_date: f.delivery_date.value, install_date: f.install_date.value };
         if (!editing) {
           body.prepaid = f.prepaid.value || 0;
           if (lead) body.lead_id = lead.id;
@@ -560,6 +568,8 @@ function openOrderForm({ lead, order, onSaved }) {
       } },
       h("div", { class: "grid2" }, h("label", { class: "field" }, "Клиент", f.customer_name), h("label", { class: "field" }, "Телефон", f.phone)),
       h("label", { class: "field" }, "Что заказано", f.title),
+      h("div", { class: "grid2" }, h("label", { class: "field" }, "№ договора", f.contract_number), h("label", { class: "field" }, "Населённый пункт", f.locality)),
+      h("div", { class: "grid2" }, h("label", { class: "field" }, "Дата доставки", f.delivery_date), h("label", { class: "field" }, "Дата монтажа", f.install_date)),
       h("div", { class: "grid2" }, h("label", { class: "field" }, "Сумма заказа, ₽", f.total), editing ? null : h("label", { class: "field" }, "Предоплата, ₽", f.prepaid)),
       editing ? h("div", { class: "muted small", text: "Платежи и график меняются в карточке заказа." }) : [h("label", { class: "row", style: "cursor:pointer" }, useInst, "Рассрочка (платежи по графику)"), instBox],
       h("label", { class: "field" }, "Заметка", f.note),
@@ -570,3 +580,30 @@ function openOrderForm({ lead, order, onSaved }) {
 /* ---------- запуск ---------- */
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && modals.length) modals[modals.length - 1].querySelector(".x")?.click(); });
 start();
+
+/* ---------- общий поиск в шапке: № договора, клиент, телефон, населённый пункт ---------- */
+function globalSearch() {
+  const input = h("input", { type: "search", placeholder: "Найти по № договора, имени, телефону", autocomplete: "off", "aria-label": "Поиск по CRM" });
+  const box = h("div", { class: "gs-results hidden" });
+  const wrap = h("div", { class: "gsearch" }, input, box);
+  let timer, seq = 0;
+  const hide = () => { box.classList.add("hidden"); box.replaceChildren(); };
+  const go = (fn) => () => { hide(); input.value = ""; fn(); };
+  const item = (title, sub, fn) => h("button", { type: "button", class: "gs-item", onclick: go(fn) }, h("b", { text: title }), h("span", { class: "muted small", text: sub }));
+  async function search() {
+    const q = input.value.trim(), mine = ++seq;
+    if (!q) return hide();
+    const r = await run(() => api("GET", "/search?q=" + encodeURIComponent(q)));
+    if (!r || mine !== seq) return;
+    const groups = [];
+    if (r.contracts.length) groups.push(h("div", { class: "gs-h", text: "Договоры" }), ...r.contracts.map((k) => item((k.number ? "№" + k.number + " · " : "") + k.client_name, [k.title, CONTRACT_STATE[k.state]].join(" · "), () => openContract(k, () => renderTab(true)))));
+    if (r.orders.length) groups.push(h("div", { class: "gs-h", text: "Заказы и рассрочки" }), ...r.orders.map((o) => item((o.contract_number ? "№" + o.contract_number + " · " : "") + o.customer_name, [o.title, o.locality].filter(Boolean).join(" · "), () => openOrder(o.id, () => renderTab(true)))));
+    if (r.clients.length) groups.push(h("div", { class: "gs-h", text: "Клиенты" }), ...r.clients.map((c) => item(c.name, [c.phone, c.address].filter(Boolean).join(" · "), () => openClient(c.id))));
+    box.replaceChildren(...(groups.length ? groups : [h("div", { class: "gs-h", text: "Ничего не найдено" })]));
+    box.classList.remove("hidden");
+  }
+  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, 250); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Escape") { hide(); input.blur(); } });
+  document.addEventListener("click", (e) => { if (!wrap.contains(e.target)) hide(); });
+  return wrap;
+}

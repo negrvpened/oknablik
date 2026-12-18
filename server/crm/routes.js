@@ -3,9 +3,11 @@ import rateLimit from "express-rate-limit";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { COOKIE_NAME, createAuth, parseUsers, readCookie } from "./auth.js";
+import { COOKIE_NAME, checkPassword, createAuth, parseUsers, readCookie } from "./auth.js";
 import { METRIKA_COUNTER_ID, syncMetrika } from "./metrika.js";
 import { migrateCrm } from "./schema.js";
+import { registerHrRoutes, ROLES } from "./hr.js";
+import { registerStockRoutes } from "./stock.js";
 import { describeUpdate, migrateBot, registerBotRoutes, trackBotEvent } from "./bot.js";
 import {
   TZ, addDays, classifySource, computeOrder, dateRange, daysBetween,
@@ -122,21 +124,35 @@ export function createCrm({ pool, isDbReady }) {
     message: { error: "Слишком много попыток входа. Подождите 15 минут." }
   });
 
-  router.post("/api/login", loginLimiter, (req, res) => {
+  router.post("/api/login", loginLimiter, handle(async (req, res) => {
     const { login, password } = req.body || {};
-    if (!auth.check(login, password)) return res.status(401).json({ error: "Неверный логин или пароль" });
-    const name = String(login).trim();
-    res.cookie(COOKIE_NAME, auth.issue(name), {
-      httpOnly: true, sameSite: "strict", secure: req.secure, maxAge: auth.maxAgeSeconds * 1000, path: "/crm"
-    });
-    res.json({ user: name });
-  });
+    const cookieOpts = (seconds) => ({ httpOnly: true, sameSite: "strict", secure: req.secure, maxAge: seconds * 1000, path: "/crm" });
+    if (auth.check(login, password)) {
+      const name = String(login).trim();
+      res.cookie(COOKIE_NAME, auth.issue(name), cookieOpts(auth.maxAgeSeconds));
+      return res.json({ user: name, role: "admin" });
+    }
+    // Сотрудники: логин и пароль, заданные в разделе «Сотрудники».
+    if (isDbReady()) {
+      const row = (await pool.query(
+        "SELECT id, name, pass_salt, pass_hash, pass_version, active FROM crm_staff WHERE login = $1",
+        [String(login || "").trim().toLowerCase()])).rows[0];
+      // Хеш считается и для несуществующего логина — время ответа не выдаёт, есть ли такой сотрудник.
+      const ok = checkPassword(password, row?.pass_salt || "00", row?.pass_hash || "00".repeat(64));
+      if (row && ok && row.active) {
+        res.cookie(COOKIE_NAME, auth.issueStaff(row.id, row.pass_version), cookieOpts(auth.staffMaxAgeSeconds));
+        return res.json({ user: row.name, role: "staff" });
+      }
+    }
+    res.status(401).json({ error: "Неверный логин или пароль" });
+  }));
 
   router.post("/api/logout", (_req, res) => {
     res.clearCookie(COOKIE_NAME, { path: "/crm" });
     res.json({ ok: true });
   });
 
+  // Руководитель (логины из CRM_USERS): полный доступ. Эти проверки не пускают сотрудников.
   const requireAuth = (req, res, next) => {
     const user = auth.verify(readCookie(req.headers.cookie, COOKIE_NAME));
     if (!user) return res.status(401).json({ error: "Нужно войти" });
@@ -145,8 +161,31 @@ export function createCrm({ pool, isDbReady }) {
     next();
   };
 
-  router.get("/api/me", requireAuth, (req, res) => res.json({
-    user: req.user, statuses: STATUSES, metrika_configured: Boolean(metrikaToken), counter_id: METRIKA_COUNTER_ID
+  // Сотрудник: видит только свои выезды и свою зарплату. Блокировка и смена пароля действуют сразу.
+  const loadStaff = async (actor) => {
+    const row = (await pool.query("SELECT id, name, phone, role, active, pass_version FROM crm_staff WHERE id = $1", [actor.id])).rows[0];
+    return row && row.active && row.pass_version === actor.version ? row : null;
+  };
+  const requireStaff = handle(async (req, res, next) => {
+    const actor = auth.verifyAny(readCookie(req.headers.cookie, COOKIE_NAME));
+    if (actor?.kind !== "staff") return res.status(401).json({ error: "Нужно войти" });
+    if (!isDbReady()) return res.status(503).json({ error: "База данных недоступна" });
+    const staff = await loadStaff(actor);
+    if (!staff) return res.status(401).json({ error: "Нужно войти" });
+    req.staff = staff;
+    next();
+  });
+
+  router.get("/api/me", handle(async (req, res) => {
+    const actor = auth.verifyAny(readCookie(req.headers.cookie, COOKIE_NAME));
+    if (!actor) return res.status(401).json({ error: "Нужно войти" });
+    if (!isDbReady()) return res.status(503).json({ error: "База данных недоступна" });
+    if (actor.kind === "staff") {
+      const staff = await loadStaff(actor);
+      if (!staff) return res.status(401).json({ error: "Нужно войти" });
+      return res.json({ role: "staff", user: staff.name, staff: { id: staff.id, name: staff.name, role: ROLES[staff.role] || "" } });
+    }
+    res.json({ role: "admin", user: actor.user, statuses: STATUSES, metrika_configured: Boolean(metrikaToken), counter_id: METRIKA_COUNTER_ID });
   }));
 
   // ---------- заявки ----------
@@ -222,6 +261,7 @@ export function createCrm({ pool, isDbReady }) {
     const params = [];
     const set = (column, value) => { params.push(value); sets.push(`${column} = $${params.length}`); };
     const events = [];
+    let measureJob = false;
 
     for (const [field, max] of [["name", 100], ["service", 120], ["address", 250], ["comment", 1500]]) {
       if (typeof body[field] === "string") {
@@ -255,7 +295,7 @@ export function createCrm({ pool, isDbReady }) {
         set("manager", req.user);
         set("stage_reached", Math.max(existing.stage_reached, STATUSES[status].rank));
         set("lost_reason", reason);
-        if (status === "measure") set("measure_at", measureAt);
+        if (status === "measure") { set("measure_at", measureAt); measureJob = true; }
         if (STATUSES[status].rank >= 1 && !existing.called_at) set("called_at", new Date());
         if (status === "ordered" && !existing.ordered_at) set("ordered_at", new Date());
         let text = "Статус: " + STATUSES[status].label;
@@ -271,6 +311,16 @@ export function createCrm({ pool, isDbReady }) {
       await pool.query(`UPDATE website_requests SET ${sets.join(", ")} WHERE id = $${params.length}`, params);
       if (!events.length) events.push(["edit", "Изменены данные заявки"]);
       for (const [kind, text] of events) await addEvent(pool, id, req.user, kind, text);
+      // Запись на замер из заявки сама появляется во вкладке «Замеры» (данные клиента подставляются, потом их можно поправить).
+      if (measureJob) {
+        const lead = await loadLead(id);
+        const planned = (await pool.query("SELECT id FROM crm_jobs WHERE lead_id = $1 AND kind = 'measure' AND status = 'planned' LIMIT 1", [id])).rows[0];
+        if (planned) await pool.query("UPDATE crm_jobs SET scheduled_at = $1 WHERE id = $2", [lead.measure_at, planned.id]);
+        else await pool.query(
+          `INSERT INTO crm_jobs (kind, lead_id, customer_name, phone, address, interest, client_comment, scheduled_at)
+           VALUES ('measure', $1, $2, $3, $4, $5, $6, $7)`,
+          [id, lead.name, lead.phone, lead.address, lead.service, lead.comment, lead.measure_at]);
+      }
     }
     res.json({ lead: await loadLead(id) });
   }));
@@ -356,6 +406,8 @@ export function createCrm({ pool, isDbReady }) {
     res.json({ order });
   }));
 
+  const orderDate = (v) => (isDate(v) ? v : null);
+
   function validateSchedule(raw) {
     if (raw === undefined) return { rows: undefined };
     if (!Array.isArray(raw) || raw.length > 60) return { error: "График платежей: не больше 60 строк" };
@@ -387,9 +439,10 @@ export function createCrm({ pool, isDbReady }) {
     try {
       await client.query("BEGIN");
       const ins = await client.query(
-        `INSERT INTO crm_orders (lead_id, customer_name, phone, title, total, note, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-        [leadId, customer, clean(b.phone, 40), title, total, clean(b.note, 1000), req.user]);
+        `INSERT INTO crm_orders (lead_id, customer_name, phone, title, total, note, created_by, contract_number, locality, delivery_date, install_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+        [leadId, customer, clean(b.phone, 40), title, total, clean(b.note, 1000), req.user,
+          clean(b.contract_number, 40), clean(b.locality, 120), orderDate(b.delivery_date), orderDate(b.install_date)]);
       orderId = ins.rows[0].id;
       for (const row of sched.rows || []) {
         await client.query("INSERT INTO crm_schedule (order_id, due_date, amount) VALUES ($1, $2, $3)", [orderId, row.due_date, row.amount]);
@@ -422,6 +475,10 @@ export function createCrm({ pool, isDbReady }) {
     if (b.title !== undefined) { const v = clean(b.title, 200); if (!v) return res.status(400).json({ error: "Укажите, что заказано" }); set("title", v); }
     if (b.phone !== undefined) set("phone", clean(b.phone, 40));
     if (b.note !== undefined) set("note", clean(b.note, 1000));
+    if (b.contract_number !== undefined) set("contract_number", clean(b.contract_number, 40));
+    if (b.locality !== undefined) set("locality", clean(b.locality, 120));
+    if (b.delivery_date !== undefined) set("delivery_date", orderDate(b.delivery_date));
+    if (b.install_date !== undefined) set("install_date", orderDate(b.install_date));
     if (b.total !== undefined) { const v = money(b.total); if (!(v > 0)) return res.status(400).json({ error: "Сумма заказа должна быть больше нуля" }); set("total", v); }
     const sched = validateSchedule(b.schedule);
     if (sched.error) return res.status(400).json({ error: sched.error });
@@ -542,10 +599,13 @@ export function createCrm({ pool, isDbReady }) {
   }));
 
   registerBotRoutes(router, { pool, requireAuth, handle });
+  registerHrRoutes(router, { pool, auth, requireAuth, requireStaff, handle });
+  registerStockRoutes(router, { pool, requireAuth, handle });
 
   // ---------- интерфейс ----------
   router.use("/api", (_req, res) => res.status(404).json({ error: "Не найдено" }));
   router.use((err, _req, res, _next) => {
+    if (err?.expose && err.status) return res.status(err.status).json({ error: err.message });
     console.error("CRM error:", err);
     res.status(500).json({ error: "Внутренняя ошибка сервера" });
   });

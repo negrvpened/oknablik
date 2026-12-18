@@ -18,7 +18,19 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(sha(a), sha(b));
 }
 
+// Пароли сотрудников хранятся только в виде scrypt-хеша.
+export function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  return { salt, hash: crypto.scryptSync(String(password), salt, 64).toString("hex") };
+}
+export function checkPassword(password, salt, hash) {
+  if (!salt || !hash) return false;
+  const a = Buffer.from(crypto.scryptSync(String(password ?? ""), salt, 64).toString("hex"));
+  const b = Buffer.from(hash);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 export const COOKIE_NAME = "crm_session";
+export const STAFF_SESSION_MS = 14 * 24 * 60 * 60 * 1000;
 const SESSION_MS = 12 * 60 * 60 * 1000;
 
 export function createAuth(users, secretOverride) {
@@ -53,7 +65,28 @@ export function createAuth(users, secretOverride) {
         return null;
       }
     },
-    maxAgeSeconds: SESSION_MS / 1000
+    // Сессия сотрудника: живёт дольше (телефон), закрывается при смене пароля или блокировке (v — версия пароля).
+    issueStaff(id, version) {
+      const body = Buffer.from(JSON.stringify({ s: id, v: version, exp: Date.now() + STAFF_SESSION_MS })).toString("base64url");
+      return body + "." + sign(body);
+    },
+    // Возвращает { kind: "admin", user } | { kind: "staff", id, version } | null.
+    verifyAny(token) {
+      if (typeof token !== "string") return null;
+      const [body, sig] = token.split(".");
+      if (!body || !sig) return null;
+      const expected = sign(body);
+      if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+      try {
+        const data = JSON.parse(Buffer.from(body, "base64url").toString());
+        if (!(data.exp >= Date.now())) return null;
+        if (data.u) return users.has(data.u) ? { kind: "admin", user: data.u } : null;
+        if (Number.isSafeInteger(data.s)) return { kind: "staff", id: data.s, version: data.v };
+      } catch { /* ignore */ }
+      return null;
+    },
+    maxAgeSeconds: SESSION_MS / 1000,
+    staffMaxAgeSeconds: STAFF_SESSION_MS / 1000
   };
 }
 

@@ -150,3 +150,61 @@ table.t td.num, table.t th.num { text-align: right; white-space: nowrap; }
 #toasts { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 100; display: flex; flex-direction: column; gap: 8px; align-items: center; width: calc(100% - 24px); max-width: 420px; }
 .toast { background: var(--text); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, .25); }
 .toast.err { background: var(--red-d); }
+
+/* ---------- сотрудники, договоры, телефон ---------- */
+.order.is-off { opacity: .6; }
+.picklist { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.pick { text-align: left; border: 1px solid var(--line); background: #fff; padding: 10px 12px; border-radius: 9px; cursor: pointer; }
+.pick:hover { background: var(--bg); }
+.stackb { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+.cred { background: var(--bg); padding: 12px; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.5 ui-monospace, monospace; user-select: all; }
+.entry { display: grid; grid-template-columns: 150px 1fr auto; gap: 8px 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #f0f1f3; }
+.entry:last-child { border-bottom: 0; }
+.badge.e-pay, .badge.e-bonus { background: var(--green-bg); color: var(--green); }
+.badge.e-fine { background: var(--red-bg); color: var(--red-d); }
+.badge.e-issue { background: var(--amber-bg); color: var(--amber); }
+.badge.e-payout { background: var(--blue-bg); color: var(--blue); }
+.amt.fine { color: var(--red-d); } .amt.pay, .amt.bonus { color: var(--green); }
+.hidden-input { display: none; }
+
+/* кабинет сотрудника */
+.staff-main { padding-bottom: 90px; }
+.staffbar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; background: var(--card); border-top: 1px solid var(--line); z-index: 30; padding-bottom: env(safe-area-inset-bottom); }
+.staffbar button { flex: 1; border: 0; background: none; padding: 16px 8px; font-size: 16px; font-weight: 700; color: var(--muted); }
+.staffbar button.on { color: var(--red-d); box-shadow: inset 0 3px 0 var(--red); }
+.jobcard { display: flex; flex-direction: column; gap: 10px; font-size: 16px; }
+.jobcard .jc-name { font-size: 20px; font-weight: 800; }
+.jobcard .jc-note { background: var(--bg); padding: 10px; border-radius: 9px; white-space: pre-wrap; }
+.jobcard .jc-actions > * { flex: 1; text-align: center; text-decoration: none; }
+.muted-card { opacity: .85; font-size: 14px; }
+.btn.big { padding: 14px 16px; font-size: 16px; min-height: 48px; display: inline-flex; align-items: center; justify-content: center; color: var(--text); }
+.btn.primary.big { color: #fff; }
+
+/* телефон */
+@media (max-width: 720px) {
+  nav.tabs { order: 5; width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; margin: 0 -4px; padding-bottom: 2px; }
+  nav.tabs::-webkit-scrollbar { display: none; }
+  nav.tabs button { white-space: nowrap; padding: 10px 14px; }
+  header.top .in { padding: 8px 12px; gap: 8px; }
+  main { padding: 12px; }
+  input, select, textarea { font-size: 16px; min-height: 44px; }
+  .btn { min-height: 40px; }
+  .chip { padding: 9px 14px; }
+  .overlay { padding: 0; }
+  .modal { max-width: none; min-height: 100%; border-radius: 0; padding: 18px 14px 40px; }
+  .entry { grid-template-columns: 1fr auto; }
+  .entry > :nth-child(2) { grid-column: 1 / -1; order: 3; }
+  .stackb { align-items: flex-start; }
+  .cards { grid-template-columns: 1fr 1fr; }
+  .kpi .v { font-size: 22px; }
+}
+
+/* общий поиск */
+.gsearch { position: relative; width: 300px; max-width: 100%; }
+.gsearch input { padding: 8px 11px; }
+.gs-results { position: absolute; top: calc(100% + 6px); left: 0; width: 420px; max-width: calc(100vw - 24px); max-height: 70vh; overflow-y: auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.18); z-index: 40; padding: 6px; }
+.gs-h { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; padding: 8px 8px 4px; }
+.gs-item { display: flex; flex-direction: column; align-items: flex-start; width: 100%; text-align: left; border: 0; background: none; padding: 9px 10px; border-radius: 8px; cursor: pointer; }
+.gs-item:hover { background: var(--bg); }
+@media (min-width: 1100px) { .gs-results { left: auto; right: 0; } }
+@media (max-width: 720px) { .gsearch { order: 4; width: 100%; } .gs-results { left: 0; right: 0; width: auto; } }

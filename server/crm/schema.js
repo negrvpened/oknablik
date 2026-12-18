@@ -86,4 +86,217 @@ export async function migrateCrm(pool) {
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL DEFAULT '{}'::jsonb
     )`);
+
+  // ---------- сотрудники, выезды, начисления ----------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_staff (
+      id BIGSERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT 'installer',
+      login TEXT NOT NULL UNIQUE,
+      pass_salt TEXT NOT NULL DEFAULT '',
+      pass_hash TEXT NOT NULL DEFAULT '',
+      pass_version INTEGER NOT NULL DEFAULT 1,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_jobs (
+      id BIGSERIAL PRIMARY KEY,
+      staff_id BIGINT REFERENCES crm_staff(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL DEFAULT 'install',
+      contract_id BIGINT,
+      customer_name TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      scheduled_at TIMESTAMPTZ,
+      status TEXT NOT NULL DEFAULT 'planned',
+      note TEXT NOT NULL DEFAULT '',
+      result_note TEXT NOT NULL DEFAULT '',
+      done_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query(`ALTER TABLE crm_jobs
+    ADD COLUMN IF NOT EXISTS locality TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS interest TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS client_comment TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lead_id BIGINT`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_jobs_staff_idx ON crm_jobs (staff_id, scheduled_at)");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_staff_entries (
+      id BIGSERIAL PRIMARY KEY,
+      staff_id BIGINT NOT NULL REFERENCES crm_staff(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      entry_date DATE NOT NULL,
+      job_id BIGINT REFERENCES crm_jobs(id) ON DELETE SET NULL,
+      subject TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      user_name TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_staff_entries_idx ON crm_staff_entries (staff_id, entry_date)");
+
+  // ---------- клиенты, договоры, автомобили ----------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_clients (
+      id BIGSERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      phone_norm TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_clients_phone_idx ON crm_clients (phone_norm)");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_contracts (
+      id BIGSERIAL PRIMARY KEY,
+      client_id BIGINT NOT NULL REFERENCES crm_clients(id) ON DELETE CASCADE,
+      number TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      signed_at DATE NOT NULL,
+      deadline_at DATE,
+      installed_at DATE,
+      warranty_months INTEGER NOT NULL DEFAULT 36,
+      cancelled BOOLEAN NOT NULL DEFAULT FALSE,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_contracts_client_idx ON crm_contracts (client_id)");
+  await pool.query("ALTER TABLE crm_jobs ADD COLUMN IF NOT EXISTS car_id BIGINT");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_cars (
+      id BIGSERIAL PRIMARY KEY,
+      model TEXT NOT NULL,
+      plate TEXT NOT NULL DEFAULT '',
+      year INTEGER,
+      staff_id BIGINT REFERENCES crm_staff(id) ON DELETE SET NULL,
+      osago_until DATE,
+      service_until DATE,
+      mileage INTEGER,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+
+  // ---------- сотрудники, выезды, начисления ----------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_staff (
+      id BIGSERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT 'installer',
+      login TEXT NOT NULL UNIQUE,
+      pass_salt TEXT NOT NULL DEFAULT '',
+      pass_hash TEXT NOT NULL DEFAULT '',
+      pass_version INTEGER NOT NULL DEFAULT 1,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_clients (
+      id BIGSERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      phone_norm TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_clients_phone_idx ON crm_clients (phone_norm)");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_contracts (
+      id BIGSERIAL PRIMARY KEY,
+      client_id BIGINT NOT NULL REFERENCES crm_clients(id) ON DELETE CASCADE,
+      number TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      signed_at DATE NOT NULL,
+      deadline_at DATE,
+      installed_at DATE,
+      warranty_months INTEGER NOT NULL DEFAULT 36,
+      cancelled BOOLEAN NOT NULL DEFAULT FALSE,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_contracts_client_idx ON crm_contracts (client_id)");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_jobs (
+      id BIGSERIAL PRIMARY KEY,
+      staff_id BIGINT REFERENCES crm_staff(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL DEFAULT 'install',
+      contract_id BIGINT REFERENCES crm_contracts(id) ON DELETE SET NULL,
+      customer_name TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      scheduled_at TIMESTAMPTZ,
+      status TEXT NOT NULL DEFAULT 'planned',
+      note TEXT NOT NULL DEFAULT '',
+      result_note TEXT NOT NULL DEFAULT '',
+      done_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_jobs_staff_idx ON crm_jobs (staff_id, scheduled_at)");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_staff_entries (
+      id BIGSERIAL PRIMARY KEY,
+      staff_id BIGINT NOT NULL REFERENCES crm_staff(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      entry_date DATE NOT NULL,
+      job_id BIGINT REFERENCES crm_jobs(id) ON DELETE SET NULL,
+      subject TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      user_name TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_staff_entries_idx ON crm_staff_entries (staff_id, entry_date)");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_cars (
+      id BIGSERIAL PRIMARY KEY,
+      model TEXT NOT NULL,
+      plate TEXT NOT NULL DEFAULT '',
+      year INTEGER,
+      staff_id BIGINT REFERENCES crm_staff(id) ON DELETE SET NULL,
+      osago_until DATE,
+      service_until DATE,
+      mileage INTEGER,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query(`ALTER TABLE crm_orders
+    ADD COLUMN IF NOT EXISTS contract_number TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS locality TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS delivery_date DATE,
+    ADD COLUMN IF NOT EXISTS install_date DATE`);
+  await pool.query("ALTER TABLE crm_contracts ADD COLUMN IF NOT EXISTS supplier_order_no TEXT NOT NULL DEFAULT ''");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_locations (
+      id BIGSERIAL PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT 'warehouse',
+      name TEXT NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT ''
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS crm_stock (
+      id BIGSERIAL PRIMARY KEY,
+      location_id BIGINT NOT NULL REFERENCES crm_locations(id),
+      order_ref TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      qty INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'in_stock',
+      received_at DATE NOT NULL,
+      issued_at DATE,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS crm_stock_loc_idx ON crm_stock (location_id, status)");
 }

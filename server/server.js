@@ -12,6 +12,8 @@ app.disable("x-powered-by");
 // Render стоит за прокси: нужно для настоящего IP клиента (лимиты запросов) и флага Secure у cookie.
 app.set("trust proxy", 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
+// Импорт клиентов и договоров из таблицы — крупные тела; остальное ограничено 20 КБ.
+app.use("/crm/api/import", express.json({ limit: "2mb" }));
 app.use(express.json({ limit: "20kb" }));
 
 const allowedOrigins = (process.env.ALLOWED_ORIGIN || "")
