@@ -208,3 +208,9 @@ table.t td.num, table.t th.num { text-align: right; white-space: nowrap; }
 .gs-item:hover { background: var(--bg); }
 @media (min-width: 1100px) { .gs-results { left: auto; right: 0; } }
 @media (max-width: 720px) { .gsearch { order: 4; width: 100%; } .gs-results { left: 0; right: 0; width: auto; } }
+
+/* переписка с ботом */
+.chat { display: flex; flex-direction: column; gap: 8px; max-height: 45vh; overflow-y: auto; margin-top: 12px; }
+.msg { max-width: 85%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.in { align-self: flex-start; background: var(--grey-bg); }
+.msg.out { align-self: flex-end; background: var(--blue-bg); }

@@ -4,6 +4,7 @@ import rateLimit from "express-rate-limit";
 import nodemailer from "nodemailer";
 import pg from "pg";
 import { createCrm, cleanTrack } from "./crm/routes.js";
+import { CONTACT_BUTTONS, contactPhone } from "./crm/bot.js";
 import { classifySource, normPhone } from "./crm/util.js";
 
 const { Pool } = pg;
@@ -64,7 +65,12 @@ let markDbSettled;
 const dbSettled = new Promise((resolve) => { markDbSettled = resolve; });
 let crmSchemaReady = false;
 
-const crm = createCrm({ pool, isDbReady: () => databaseStatus === "ready" && crmSchemaReady });
+const crm = createCrm({
+  pool,
+  isDbReady: () => databaseStatus === "ready" && crmSchemaReady,
+  // Сообщения клиентам из CRM. Без токена функции нет — CRM покажет, что бот не подключён.
+  sendBotMessage: process.env.MAX_BOT_TOKEN ? (userId, text, buttons) => sendBotMessage(userId, text, buttons) : null
+});
 // На поддомене crm.* корень сразу ведёт в CRM: crm.oknablik.ru открывается без «/crm/».
 app.get("/", (req, res, next) => (req.hostname.startsWith("crm.") ? res.redirect("/crm/") : next()));
 app.use("/crm", crm.router);
@@ -241,13 +247,40 @@ async function showCategoryServices(userId, categoryId) {
 async function saveBotLead(userId, service, details) {
   if (!pool || databaseStatus !== "ready" || !crmSchemaReady) return;
   const phoneMatch = details.match(/(?:\+7|8|7)?[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/);
-  const phone = phoneMatch ? phoneMatch[0].trim() : "";
-  const known = (await pool.query("SELECT name FROM bot_users WHERE user_id = $1", [String(userId)])).rows[0]?.name;
+  const user = (await pool.query("SELECT name, phone FROM bot_users WHERE user_id = $1", [String(userId)])).rows[0];
+  const phone = phoneMatch ? phoneMatch[0].trim() : user?.phone || "";
+  const known = user?.name;
   await pool.query(
     "INSERT INTO website_requests (name, phone, service, address, comment, phone_norm, source, track) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     [known || "Клиент из бота MAX", phone, service.slice(0, 120), "", details.slice(0, 1500), normPhone(phone),
       "Чат-бот MAX", JSON.stringify({ max_user_id: String(userId) })]
   );
+}
+
+async function notifyGroup(text) {
+  if (!process.env.MAX_BOT_TOKEN || !process.env.MAX_CHAT_ID) return;
+  try {
+    const response = await fetch("https://platform-api2.max.ru/messages?chat_id=" + encodeURIComponent(process.env.MAX_CHAT_ID), {
+      method: "POST",
+      headers: { "Authorization": process.env.MAX_BOT_TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!response.ok) console.error("MAX group notify:", response.status);
+  } catch (error) {
+    console.error("MAX group notify failed:", String(error));
+  }
+}
+
+// Менеджер писал этому человеку из CRM за последние 3 дня — его ответ не перебиваем меню.
+async function inManagerDialog(userId) {
+  if (!crmSchemaReady) return false;
+  try {
+    return (await pool.query("SELECT 1 FROM bot_messages WHERE user_id = $1 AND direction = 'out' AND created_at > NOW() - interval '3 days' LIMIT 1", [String(userId)])).rowCount > 0;
+  } catch (error) {
+    console.error("bot dialog check:", String(error));
+    return false;
+  }
 }
 
 async function saveBotRequest(userId, service, details) {
@@ -334,7 +367,7 @@ async function handleMaxUpdate(update) {
         );
       }
       return sendBotMessage(userId,
-        "Вы выбрали: " + service + ".\n\nЧтобы оформить заявку, одним сообщением напишите ваше имя, телефон, адрес и что именно нужно: замер, консультация или и то и другое. Укажите удобное время для связи.");
+        "Вы выбрали: " + service + ".\n\nЧтобы оформить заявку, одним сообщением напишите ваше имя, телефон, адрес и что именно нужно: замер, консультация или и то и другое. Укажите удобное время для связи.", CONTACT_BUTTONS);
     }
     if (payload.startsWith("service:other:")) {
       const parts = payload.split(":");
@@ -348,7 +381,7 @@ async function handleMaxUpdate(update) {
         );
       }
       return sendBotMessage(userId,
-        "Вы выбрали: " + category.title + " — " + service + ".\n\nЧтобы оформить заявку, одним сообщением напишите ваше имя, телефон, адрес и подробнее опишите задачу. При необходимости укажите удобное время для звонка.");
+        "Вы выбрали: " + category.title + " — " + service + ".\n\nЧтобы оформить заявку, одним сообщением напишите ваше имя, телефон, адрес и подробнее опишите задачу. При необходимости укажите удобное время для звонка.", CONTACT_BUTTONS);
     }
     return;
   }
@@ -365,6 +398,11 @@ async function handleMaxUpdate(update) {
   const userId = sender.user_id;
   if (!userId || sender.is_bot) return;
   const text = String(message.body?.text || message.text || "").trim();
+  const sharedPhone = contactPhone(message);
+  if (sharedPhone) {
+    await notifyGroup(`Клиент из бота оставил номер: ${sender.name || sender.first_name || "без имени"}, ${sharedPhone}`);
+    return sendBotMessage(userId, "Спасибо, номер получен! Если ещё не описали задачу, напишите её следующим сообщением.");
+  }
   if (!text) return;
   if (/^\/(start|menu)(?:\s|$)/i.test(text) || /^начать$/i.test(text)) {
     return showMainMenu(userId);
@@ -382,6 +420,8 @@ async function handleMaxUpdate(update) {
         console.error("Could not process MAX bot request:", String(error));
         await sendBotMessage(userId, "Не удалось передать заявку автоматически. Пожалуйста, попробуйте ещё раз позже или позвоните нам.");
       }
+    } else if (await inManagerDialog(userId)) {
+      await notifyGroup(`Ответ клиента из бота (${sender.name || sender.first_name || "без имени"}): ${text.slice(0, 500)}\nОтветить можно в CRM, вкладка «Бот».`);
     } else {
       await showMainMenu(userId);
     }

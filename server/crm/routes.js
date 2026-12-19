@@ -49,7 +49,7 @@ export function cleanTrack(raw) {
   return out;
 }
 
-export function createCrm({ pool, isDbReady }) {
+export function createCrm({ pool, isDbReady, sendBotMessage }) {
   const users = parseUsers(process.env.CRM_USERS);
   const enabled = users.size > 0;
   const auth = createAuth(users, process.env.CRM_SESSION_SECRET);
@@ -598,7 +598,7 @@ export function createCrm({ pool, isDbReady }) {
     });
   }));
 
-  registerBotRoutes(router, { pool, requireAuth, handle });
+  registerBotRoutes(router, { pool, requireAuth, handle, sendBotMessage });
   registerHrRoutes(router, { pool, auth, requireAuth, requireStaff, handle });
   registerStockRoutes(router, { pool, requireAuth, handle });
 

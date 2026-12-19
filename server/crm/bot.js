@@ -21,8 +21,32 @@ export async function migrateBot(pool) {
       label TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
+  await pool.query("ALTER TABLE bot_users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT ''");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS bot_messages (
+      id BIGSERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      text TEXT NOT NULL,
+      manager TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS bot_messages_user_idx ON bot_messages (user_id, id)");
   await pool.query("CREATE INDEX IF NOT EXISTS bot_events_created_idx ON bot_events (created_at)");
   await pool.query("CREATE INDEX IF NOT EXISTS bot_events_user_idx ON bot_events (user_id, created_at)");
+}
+
+// Номер из вложения «контакт» (кнопка «Отправить мой номер»). Чужой пересланный контакт не считается.
+export function contactPhone(message) {
+  const att = (message?.body?.attachments || []).find((a) => a?.type === "contact");
+  if (!att) return "";
+  const p = att.payload || {};
+  const owner = p.max_info?.user_id;
+  if (owner && message.sender?.user_id && String(owner) !== String(message.sender.user_id)) return "";
+  const m = String(p.vcf_info || "").replace(/\\r\\n|\\n/g, "\n").match(/^TEL[^:\r\n]*:([+\d\s()-]+)/im);
+  const digits = m ? m[1].replace(/\D/g, "") : "";
+  if (digits.length < 10 || digits.length > 15) return "";
+  return digits.length === 11 && /^[78]/.test(digits) ? "+7" + digits.slice(1) : "+" + digits;
 }
 
 // Превращает событие MAX в запись аналитики: { userId, name, username, kind, label } или null.
@@ -55,10 +79,12 @@ export function describeUpdate(update, categories) {
     const m = update.message || {};
     const s = m.sender || {};
     if (!s.user_id || s.is_bot) return null;
+    const phone = contactPhone(m);
+    if (phone) return { userId: s.user_id, name: s.name || s.first_name, username: s.username, kind: "contact", label: "Поделился номером", phone };
     const text = String(m.body?.text || m.text || "").trim();
     if (!text) return null;
     const isCommand = /^\/(start|menu)(?:\s|$)/i.test(text) || /^начать$/i.test(text);
-    return { userId: s.user_id, name: s.name || s.first_name, username: s.username, kind: isCommand ? "menu" : "message", label: isCommand ? "Команда меню" : "" };
+    return { userId: s.user_id, name: s.name || s.first_name, username: s.username, kind: isCommand ? "menu" : "message", label: isCommand ? "Команда меню" : "", text: isCommand ? "" : text };
   }
   return null;
 }
@@ -75,9 +101,58 @@ export async function trackBotEvent(pool, ev) {
     [userId, clip(ev.name, 120), clip(ev.username, 80)]
   );
   await pool.query("INSERT INTO bot_events (user_id, kind, label) VALUES ($1, $2, $3)", [userId, ev.kind, ev.label || ""]);
+  if (ev.text) await pool.query("INSERT INTO bot_messages (user_id, direction, text) VALUES ($1, 'in', $2)", [userId, clip(ev.text, 2000)]);
+  if (ev.phone) {
+    await pool.query("UPDATE bot_users SET phone = $2 WHERE user_id = $1", [userId, ev.phone]);
+    // Заявки этого человека из бота, где номера не было, получают его.
+    await pool.query("UPDATE website_requests SET phone = $2, phone_norm = $3 WHERE phone = '' AND track->>'max_user_id' = $1",
+      [userId, ev.phone, ev.phone.replace(/\D/g, "").slice(-10)]);
+  }
 }
 
-export function registerBotRoutes(router, { pool, requireAuth, handle }) {
+export const CONTACT_BUTTONS = [[{ type: "request_contact", text: "📱 Отправить мой номер" }]];
+
+export function registerBotRoutes(router, { pool, requireAuth, handle, sendBotMessage }) {
+  const userOr404 = async (req, res) => {
+    const user = (await pool.query("SELECT user_id, name, username, phone, first_seen, last_seen FROM bot_users WHERE user_id = $1", [String(req.params.id)])).rows[0];
+    if (!user) res.status(404).json({ error: "Пользователь бота не найден" });
+    return user;
+  };
+
+  // Переписка с человеком из бота: писать можно всегда по его ID, даже без ника и телефона.
+  router.get("/api/bot-users/:id", requireAuth, handle(async (req, res) => {
+    const user = await userOr404(req, res);
+    if (!user) return;
+    const messages = (await pool.query(
+      "SELECT id, direction, text, manager, created_at FROM bot_messages WHERE user_id = $1 ORDER BY id DESC LIMIT 100", [user.user_id])).rows.reverse();
+    res.json({ user, messages });
+  }));
+
+  async function send(req, res, user, text, buttons) {
+    if (!sendBotMessage) return res.status(503).json({ error: "Бот не подключён (нет MAX_BOT_TOKEN)" });
+    try {
+      await sendBotMessage(user.user_id, text, buttons);
+    } catch (error) {
+      console.error("CRM → MAX failed:", String(error));
+      return res.status(502).json({ error: "MAX не принял сообщение. Возможно, человек остановил или заблокировал бота." });
+    }
+    await pool.query("INSERT INTO bot_messages (user_id, direction, text, manager) VALUES ($1, 'out', $2, $3)", [user.user_id, text, req.user]);
+    res.json({ ok: true });
+  }
+
+  router.post("/api/bot-users/:id/message", requireAuth, handle(async (req, res) => {
+    const user = await userOr404(req, res);
+    if (!user) return;
+    const text = clip(req.body?.text, 2000);
+    if (!text) return res.status(400).json({ error: "Напишите текст сообщения" });
+    await send(req, res, user, text);
+  }));
+  router.post("/api/bot-users/:id/ask-phone", requireAuth, handle(async (req, res) => {
+    const user = await userOr404(req, res);
+    if (!user) return;
+    await send(req, res, user, "Компания «Блик»: чтобы менеджер мог вам позвонить, нажмите кнопку ниже и поделитесь номером телефона.", CONTACT_BUTTONS);
+  }));
+
   router.get("/api/bot-stats", requireAuth, handle(async (req, res) => {
     let to = isDate(req.query.to) ? req.query.to : todayStr();
     let from = isDate(req.query.from) ? req.query.from : addDays(to, -29);
@@ -107,14 +182,14 @@ export function registerBotRoutes(router, { pool, requireAuth, handle }) {
 
     // Выбрал услугу, но заявку не отправил — их стоит дожать вручную.
     const dropped = (await pool.query(
-      `SELECT u.user_id, u.name, u.username, e.label, e.created_at
+      `SELECT u.user_id, u.name, u.username, u.phone, e.label, e.created_at
        FROM bot_events e JOIN bot_users u USING (user_id)
        WHERE e.kind = 'service' AND e.id = (SELECT max(id) FROM bot_events x WHERE x.user_id = e.user_id AND x.kind = 'service')
          AND NOT EXISTS (SELECT 1 FROM bot_events r WHERE r.user_id = e.user_id AND r.kind = 'request' AND r.created_at >= e.created_at)
          AND ${range.replace(/created_at/g, "e.created_at")}
        ORDER BY e.created_at DESC LIMIT 30`, args)).rows;
     const recent = (await pool.query(
-      `SELECT u.user_id, u.name, u.username, u.first_seen, u.last_seen, u.events,
+      `SELECT u.user_id, u.name, u.username, u.phone, u.first_seen, u.last_seen, u.events,
         EXISTS (SELECT 1 FROM bot_events r WHERE r.user_id = u.user_id AND r.kind = 'request') AS requested,
         (SELECT label FROM bot_events l WHERE l.user_id = u.user_id AND l.kind IN ('service','category') ORDER BY id DESC LIMIT 1) AS last_choice
        FROM bot_users u WHERE (u.last_seen AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date

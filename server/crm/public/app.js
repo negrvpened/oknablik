@@ -199,7 +199,10 @@ async function botView() {
   const mkChip = (id, label) => h("button", { class: "chip" + (st.period === id ? " on" : ""), text: label, onclick: () => { st.period = id; renderTab(); } });
   const kpi = (v, l) => h("div", { class: "card kpi" }, h("div", { class: "v", text: v }), h("div", { class: "l", text: l }));
   const steps = [["Зашли в бота", t.users], ["Открыли направление", t.opened_category], ["Выбрали услугу", t.chose_service], ["Оставили заявку", t.requested]];
-  const who = (r) => (r.name || "Без имени") + (r.username ? " @" + r.username : "");
+  const who = (r) => h("div", {}, h("div", { text: (r.name || "Без имени") + (r.username ? " @" + r.username : "") }),
+    r.phone ? h("div", { class: "small" }, h("a", { href: telHref(r.phone), text: r.phone })) : null,
+    h("div", { class: "small muted", text: "ID " + r.user_id }),
+    h("button", { class: "btn small", text: "Написать", onclick: () => openBotChat(r.user_id) }));
   return h("div", { class: "stack" },
     h("div", { class: "chips" }, mkChip("today", "Сегодня"), mkChip("yesterday", "Вчера"), mkChip("7", "7 дней"), mkChip("30", "30 дней"), mkChip("90", "90 дней")),
     h("div", { class: "cards" },
@@ -358,6 +361,7 @@ function paintLead(box, close, data, id) {
   const kv = [["Телефон", h("a", { href: telHref(l.phone), text: l.phone })], ["Что интересовало", l.service], ["Комментарий клиента", l.comment || "—"], ["Адрес", l.address || "—"], ["Источник", l.source || "—"]];
   for (const [k, v] of trackInfo(l.track || {})) kv.push([k, v]);
   if (l.manager) kv.push(["Ответственный", l.manager]);
+  if (l.track?.max_user_id) kv.push(["Связь в MAX", h("button", { class: "btn small", text: "Написать через бота", onclick: () => openBotChat(l.track.max_user_id) })]);
 
   put(box,
     h("h2", { text: l.name }),
@@ -606,4 +610,29 @@ function globalSearch() {
   input.addEventListener("keydown", (e) => { if (e.key === "Escape") { hide(); input.blur(); } });
   document.addEventListener("click", (e) => { if (!wrap.contains(e.target)) hide(); });
   return wrap;
+}
+
+/* ---------- переписка с человеком из бота ---------- */
+async function openBotChat(userId) {
+  const path = "/bot-users/" + encodeURIComponent(userId);
+  const first = await run(() => api("GET", path));
+  if (!first) return;
+  openModal((box) => {
+    const head = h("div"), log = h("div", { class: "chat" });
+    const input = h("textarea", { placeholder: "Сообщение придёт человеку от имени бота «Блик»" });
+    const paint = ({ user, messages }) => {
+      head.replaceChildren(h("h2", { text: user.name || "Без имени" }), h("div", { class: "row small muted" }, "ID " + user.user_id, user.username ? "@" + user.username : null,
+        user.phone ? h("a", { href: telHref(user.phone), text: user.phone }) : "телефон не оставлен"));
+      log.replaceChildren(...(messages.length ? messages.map((m) => h("div", { class: "msg " + m.direction }, h("div", { text: m.text }), h("div", { class: "small muted", text: dtRu(m.created_at) + (m.manager ? " · " + m.manager : "") })))
+        : [h("div", { class: "muted small", text: "Сообщений пока нет" })]));
+      log.scrollTop = log.scrollHeight;
+    };
+    const refresh = async () => { const d = await run(() => api("GET", path)); if (d) paint(d); };
+    const post = async (btn, fn, ok) => { btn.disabled = true; const r = await run(fn); btn.disabled = false; if (r) { toast(ok); await refresh(); } return r; };
+    box.append(head, log, h("div", { class: "stack", style: "margin-top:12px" }, input, h("div", { class: "row" },
+      h("button", { class: "btn primary", text: "Отправить", onclick: async (e) => { if (!input.value.trim()) return; if (await post(e.target, () => api("POST", path + "/message", { text: input.value }), "Отправлено")) input.value = ""; } }),
+      h("button", { class: "btn", text: "Попросить номер телефона", onclick: (e) => post(e.target, () => api("POST", path + "/ask-phone"), "Запрос номера отправлен") }),
+      h("div", { class: "spacer" }), h("button", { class: "btn small", text: "Обновить", onclick: refresh }))));
+    paint(first);
+  });
 }
